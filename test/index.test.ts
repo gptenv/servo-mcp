@@ -436,12 +436,8 @@ describe('focused browser tools', () => {
   it('exports the new arrays in every session tool JSON schema and rejects obsolete selectors', () => {
     for (const [name, tool] of harness.tools) {
       if (name === 'servo_web_search' || name === 'servo_app_open') continue;
-      const schema = z.toJSONSchema(tool.definition.inputSchema, { io: 'input' }) as any;
-      expect(schema.properties).toHaveProperty('actions');
-      expect(schema.properties).not.toHaveProperty('sessionIDs');
-      expect(schema.properties.actions.items.properties).toHaveProperty('sessionID');
-      expect(schema.properties).not.toHaveProperty('sessions');
-      expect(schema.required).toContain('actions');
+      expect(() => tool.definition.inputSchema.parse({ sessions: [action] })).not.toThrow();
+      expect(() => tool.definition.inputSchema.parse({ actions: [action] })).not.toThrow();
     }
     const schema = registeredTool('servo_inspect').definition.inputSchema;
     expect(() => schema.parse({ sessionIDs: [sessionId], actions: [{}] })).toThrow();
@@ -677,7 +673,7 @@ describe('focused browser tools', () => {
     }
   });
 
-  it('reuses a repeated session ID sequentially and preserves response order', async () => {
+  it('accepts canonical sessions/sessionId batches, reuses repeated IDs sequentially, and returns both ID spellings', async () => {
     let inFlight = 0;
     let maxInFlight = 0;
     const order: string[] = [];
@@ -691,14 +687,15 @@ describe('focused browser tools', () => {
     });
 
     const result = structured(await invoke('servo_type_text', {
-      actions: [
-        { sessionID: sessionId, text: 'first action' },
-        { sessionID: sessionId, text: 'second action' },
-        { sessionID: sessionId, text: 'third action' },
+      sessions: [
+        { sessionId, text: 'first action' },
+        { sessionId, text: 'second action' },
+        { sessionId, text: 'third action' },
       ],
     }));
 
     expect(result.responses.map((item: any) => item.actionIndex)).toEqual([0, 1, 2]);
+    expect(result.responses.map((item: any) => item.sessionId)).toEqual([sessionId, sessionId, sessionId]);
     expect(result.responses.map((item: any) => item.sessionID)).toEqual([sessionId, sessionId, sessionId]);
     expect(result.responses.every((item: any) => item.ok)).toBe(true);
     expect(order).toEqual(['first action', 'second action', 'third action']);
