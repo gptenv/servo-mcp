@@ -360,7 +360,7 @@ function createServer(env: Env, publicOrigin: string) {
     // session unless the caller explicitly selects an existing session ID.
     const execution = await runSessions({ actions },
       async (browser, action) => requestHttp(action, await browser.requestHttp(action)),
-      (action) => ({ url: assertPublicHttpUrl(action.url).origin + '/' }),
+      () => ({ html: '<!doctype html><html><head><title>Servo HTTP session</title></head><body></body></html>' }),
     );
     await Promise.all(execution.responses.map(async (entry) => {
       if (!entry.ok || !('response' in entry) || !entry.response) return;
@@ -381,7 +381,7 @@ function createServer(env: Env, publicOrigin: string) {
 
   server.registerTool('servo_http_request', {
     title: 'Servo HTTP request',
-    description: 'Send HTTP(S) requests using a real Servo WASM browser session. Supply sessionID to reuse a tab, or omit it to create a tab at the request origin before performing in-page fetch(). Browser CORS, cookies, redirects and access controls apply; a new session makes an initial GET to the origin. Credential-bearing headers are rejected because page scripts can intercept fetch arguments; the tab origin must match the target URL. Returns the sessionID with status, headers, body and citation-style results.',
+    description: 'Send bounded public HTTP(S) requests through Servo-WASM’s Cloudflare MESH transport. Browser CORS does not apply, so JSON API hosts need not serve an HTML page or CORS headers. A Servo session is created or reused for each action, but HTTP requests do not inherit browser cookies; credential-bearing headers are rejected. Redirect destinations are revalidated and HTTPS downgrade redirects are blocked. Returns the sessionID with status, headers, body and citation-style results.',
     inputSchema: z.object({ actions: z.array(httpRequestSchema.strict()).min(1).max(20) }).strict(),
     _meta: httpUiMeta,
   }, async ({ actions }) => safely(() => runHttpActions(actions)));
@@ -390,7 +390,7 @@ function createServer(env: Env, publicOrigin: string) {
     const name = `servo_http_${method.toLowerCase()}`;
     server.registerTool(name, {
       title: `Servo HTTP ${method}`,
-      description: `Perform ${method} requests through Servo browser fetch() in a selected or automatically created session. Browser CORS and cookie policy apply. New sessions first navigate to the destination origin. Returns the resulting sessionID with status, headers and bounded response body.`,
+      description: `Perform ${method} requests through Servo-WASM’s bounded Cloudflare MESH transport. Browser CORS and page cookies do not apply; credential-bearing headers are rejected. Redirect destinations are revalidated. Returns the resulting sessionID with status, headers and bounded response body.`,
       inputSchema: z.object({ actions: z.array(httpVerbRequestSchema.strict()).min(1).max(20) }).strict(),
       _meta: httpUiMeta,
     }, async ({ actions }) => safely(() => runHttpActions(actions.map((action) => ({ ...action, method })))));
