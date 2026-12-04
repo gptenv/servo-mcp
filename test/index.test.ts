@@ -677,18 +677,32 @@ describe('focused browser tools', () => {
     }
   });
 
-  it('rejects duplicate explicit IDs per batch for HTTP and search without replacing sessions', async () => {
-    for (const [name, action] of [
-      ['servo_http_get', { url: 'https://example.com/api' }],
-      ['servo_web_search', { query: 'servo', provider: 'bing' }],
-    ] as const) {
-      const result = structured(await invoke(name, {
-        actions: [{ sessionID: sessionId, ...action }, { sessionID: sessionId, ...action }],
-      }));
-      expect(result.responses.every((item: { ok: boolean }) => !item.ok)).toBe(true);
-      expect(result.responses[0].error).toMatch(/only once/);
-      expect(result.responses[1].error).toMatch(/only once/);
-    }
+  it('reuses a repeated session ID sequentially and preserves response order', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const order: string[] = [];
+    defaultSession.typeText.mockImplementation(async (value: string) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      order.push(value);
+      await Promise.resolve();
+      inFlight--;
+      return { action: 'type', value };
+    });
+
+    const result = structured(await invoke('servo_type_text', {
+      actions: [
+        { sessionID: sessionId, text: 'first action' },
+        { sessionID: sessionId, text: 'second action' },
+        { sessionID: sessionId, text: 'third action' },
+      ],
+    }));
+
+    expect(result.responses.map((item: any) => item.actionIndex)).toEqual([0, 1, 2]);
+    expect(result.responses.map((item: any) => item.sessionID)).toEqual([sessionId, sessionId, sessionId]);
+    expect(result.responses.every((item: any) => item.ok)).toBe(true);
+    expect(order).toEqual(['first action', 'second action', 'third action']);
+    expect(maxInFlight).toBe(1);
   });
 
 });
