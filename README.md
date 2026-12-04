@@ -11,10 +11,11 @@ change the license of Servo or its other dependencies.
 
 ## MCP tools
 
-The server exposes focused tools. The browser UI is a ChatGPT MCP App resource, and the same app is advertised with a global sidebar entrypoint; browser tools are linked to that shared UI. The search tool has a dedicated search view within the app. Browser and HTTP tools accept an `actions` array of
-objects; each browser action carries an optional `sessionID` alongside its
-arguments. Omit `sessionID` or set it to a falsy value (`null`, `false`, `0`, or
-`""`) to create a new tab and perform the action. A truthy ID must identify an
+The server exposes focused tools. The browser UI is a ChatGPT MCP App resource, and the same app is advertised with a global sidebar entrypoint; browser tools are linked to that shared UI. The search tool has a dedicated search view within the app. Every browser, HTTP, and search tool accepts a `sessions` array of per-tab
+entries. Each entry carries its own operation arguments and optional `sessionId`.
+Omit `sessionId` or set it to a falsy value (`null`, `false`, `0`, or `""`) to
+create a new tab and perform the operation. The newer `actions` array and
+`sessionID` field remain accepted as compatibility aliases. A truthy ID must identify an
 existing session: active tabs are reused and sleeping tabs are restored
 automatically. Unknown IDs return `SESSION_NOT_FOUND` with status 404 and an
 MCP error response, without creating replacement tabs. Malformed truthy IDs are
@@ -23,8 +24,8 @@ rejected during input validation.
 Every tool returns an ordered top-level `responses` array with one response
 object per action. Each object includes `actionIndex`, its resolved `sessionID`,
 and either the action response or its error. A top-level `metadata` object
-reports aggregate response, success, and failure counts. Actions execute strictly
-in input-array order, including actions targeting the same session.
+reports aggregate response, success, and failure counts. Entries execute strictly in input-array order, including repeated targets for
+the same session.
 Status checks use the same action shape with empty action objects (`{}`). A new
 session created by a status action returns its status; an existing session
 reports runtime availability without forcing a page reload. HTTP tools now
@@ -41,7 +42,7 @@ create real Servo sessions by default and return their IDs.
 - `servo_recording_start`, `servo_recording_stop`, `servo_recording_status`,
   `servo_recording_download`
 
-The `servo_web_search` tool supports `auto`, `all`, `brave`, `google`, `bing`, `duckduckgo`, and `yandex` providers. It navigates actual Servo WASM browser sessions to search pages and parses their DOM markup. Searches accept an `actions` array with one `query`, `provider`, and optional `sessionID` per action. Each search action uses one tab and visits its providers sequentially. Search actions themselves also execute sequentially in array order; the result maps each action index to its resulting session ID. Repeating a sessionID deliberately runs multiple searches in the same tab, in order. New browser sessions can be more CPU- and memory-intensive than the old Worker-only request adapters. Search engines can change their markup, require JavaScript, or block automated browsing; results are best-effort.
+The `servo_web_search` tool supports `auto`, `all`, `brave`, `google`, `bing`, `duckduckgo`, and `yandex` providers. It navigates actual Servo WASM browser sessions to search pages and parses their DOM markup. Searches accept a `sessions` array with one `query`, `provider`, and optional `sessionId` per entry. Each search action uses one tab and visits its providers sequentially. Search entries also execute sequentially in array order; the result maps each entry index to its resulting session ID. Repeating a sessionId deliberately runs multiple searches in the same tab, in order. New browser sessions can be more CPU- and memory-intensive than the old Worker-only request adapters. Search engines can change their markup, require JavaScript, or block automated browsing; results are best-effort.
 
 For example, to run two searches in separate browsers, creating a new one
 for the first action and reusing an existing browser for the second:
@@ -55,8 +56,8 @@ for the first action and reusing an existing browser for the second:
 }
 ```
 
-Each action's session ID is paired with that same action's arguments, not placed
-in a separate positional array. The response preserves action order and reports
+Each sessionId is paired with that entry's arguments, not placed in a separate
+positional array. The response preserves action order and reports
 `actionIndex` and `sessionID` for each operation. `null`, `false`, `0`, `""`, or an omitted `sessionID` creates a fresh independent session for that action. The same truthy sessionID may be repeated in a batch to reuse one tab across multiple sequential operations.
 
 The HTTP tools send requests through Servo-WASM's **Cloudflare MESH public-network transport**, not page `fetch()`. This avoids browser CORS and opaque-origin failures when calling JSON API hosts that do not serve HTML at their root. Each action may contain `sessionID`, `width`, and `height`; a new session is initialized with a harmless inline HTML document, while an existing session is reused. The HTTP request itself is executed by the Worker transport and does not inherit page cookies or credentials. Credential-bearing headers are rejected. Each result includes the session ID for reuse.
@@ -87,7 +88,7 @@ For example, open several pages with `servo_navigate`:
 
 ```json
 {
-  "actions": [{ "url": "https://example.com" }, { "url": "https://example.org" }]
+  "sessions": [{ "url": "https://example.com" }, { "url": "https://example.org" }]
 }
 ```
 
@@ -95,11 +96,11 @@ Then inspect those tabs with `servo_inspect`:
 
 ```json
 {
-  "actions": [{ "sessionID": "<first returned ID>" }, { "sessionID": "<second returned ID>" }]
+  "sessions": [{ "sessionId": "<first returned ID>" }, { "sessionId": "<second returned ID>" }]
 }
 ```
 
-Existing and new tabs can be mixed in one call. Put a session ID directly on each action that targets an existing tab. A non-falsy sessionID may be repeated in one call; repeated operations run sequentially against that same tab. Keep each returned `sessionID` mapped to its tab; there is no
+Existing and new tabs can be mixed in one call. Put a session ID directly on each action that targets an existing tab. A non-falsy sessionId may be repeated in one call; repeated operations run sequentially against that same tab. Keep each returned `sessionID` mapped to its tab; there is no
 session-list, session-start, or session-close tool. Sessions expire after
 30 days without use.
 
