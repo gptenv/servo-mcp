@@ -160,7 +160,7 @@ function errorResult(error: unknown) {
 function createServer(env: Env, publicOrigin: string) {
   const server = new McpServer({ name: 'servo-mcp', version: '0.6.0' }, {
     instructions: [
-      'Each Servo session is one independent browser tab. Omit sessionID or use a falsy value on an action to create a new tab automatically and perform that action. There is no standalone session creation tool. Keep a mapping from a short description to its returned sessionID, and pass that exact ID on the action as sessionID for later operations. Every tool returns an ordered top-level responses array with one response object per action, plus metadata counts for all actions. Each focused browser tool runs its action entries concurrently. Sessions expire automatically after 30 days without use.',
+      'Each Servo session is one independent browser tab. Omit sessionID or use a falsy value on an action to create a new tab automatically and perform that action. There is no standalone session creation tool. Keep a mapping from a short description to its returned sessionID, and pass that exact ID on the action as sessionID for later operations. Every tool returns an ordered top-level responses array with one response object per action, plus metadata counts for all actions. Every tool executes its actions sequentially in array order. A sessionID may appear more than once to run an ordered sequence against the same tab. Sessions expire automatically after 30 days without use.',
       'The live WASM runtime has no application-level idle hold. After a browser tool call and snapshot writes finish, Cloudflare can hibernate the Durable Object; a later call restores the selected session from its persisted snapshot. No prior tool actions are replayed, and JavaScript heap state is not preserved.',
       'Screen recordings capture the viewport as low-frame-rate H.264 MP4 without audio. Start with servo_recording_start, browse while it records, stop with servo_recording_stop, check asynchronous encoding with servo_recording_status, then get a direct download link with servo_recording_download. The Durable Object stays active while a recording is running, which can add duration charges; recordings default to 2 fps and 30 seconds and are capped at 3 fps and 60 seconds. Up to three completed recordings per tab are kept for 24 hours. Download URLs are bearer links; do not share them.',
       'Each tool keeps one focused purpose. Every browser action accepts an actions array of objects, each with an optional sessionID; servo_navigate actions contain a URL or inline HTML and servo_click actions contain independent coordinates. To run dependent actions on one tab, call the focused tools in order. Browser operations automatically reopen saved tabs when their WASM runtime is not resident. Supplied IDs must already exist; unknown, closed, or expired IDs are never replaced with new tabs. Initial width and height options apply only when an action has no truthy sessionID. Status accepts the same arrays and reports whether existing runtimes are available; HTTP and search tools also create or reuse real Servo browser sessions.',
@@ -241,7 +241,7 @@ function createServer(env: Env, publicOrigin: string) {
 
   server.registerTool('servo_web_search', {
     title: 'Servo web search',
-    description: 'Run multiple web searches in separate Servo WASM browser sessions. Each actions entry has its own query/provider and optional sessionID; omitted or falsy IDs create independent new tabs. Entries run concurrently and return their session IDs. Each provider within one search action runs sequentially in that action tab, preserving browser origin, cookies and navigation state. Results are best-effort.',
+    description: 'Run multiple web searches in separate Servo WASM browser sessions. Each actions entry has its own query/provider and optional sessionID; omitted or falsy IDs create independent new tabs. Actions run sequentially in array order and return their session IDs. Each provider within one search action runs sequentially in that action tab, preserving browser origin, cookies and navigation state. Results are best-effort.',
     inputSchema: z.object({ actions: z.array(searchActionSchema).min(1).max(20) }).strict(),
     _meta: searchUiMeta,
   }, async (input) => safely(async () => runSessions(input, async (browser, action) => {
@@ -266,14 +266,22 @@ function createServer(env: Env, publicOrigin: string) {
     operation: (browser: ReturnType<typeof session>, group: T & { sessionId: string }, created: boolean) => Promise<R>,
     initialOptions: (group: T) => { url?: string; html?: string; readiness?: PageReadinessOptions } = () => ({}),
   ) => {
-    const idCounts = new Map<string, number>();
-    for (const { sessionID } of input.actions) if (sessionID) idCounts.set(sessionID, (idCounts.get(sessionID) ?? 0) + 1);
-    return { responses: await Promise.all(input.actions.map(async (group, index) => {
+    const responses: Array<{
+      actionIndex: number;
+      sessionID: string;
+      ok: boolean;
+      response?: R;
+      error?: string;
+      code?: string;
+      status?: number;
+    }> = [];
+    // Execute in input order. Repeated IDs intentionally target the same tab,
+    // so sequential execution avoids racing operations against one Durable Object.
+    for (const [index, group] of input.actions.entries()) {
       const suppliedID = group.sessionID || undefined;
       const sessionId = suppliedID ?? crypto.randomUUID();
       try {
         // Validate navigation before allocating a runtime or restoring an existing tab.
-        if (suppliedID && (idCounts.get(suppliedID) ?? 0) > 1) throw new TypeError('Each sessionID may appear only once in a tool call.');
         const options = initialOptions(group);
         if (suppliedID !== undefined && (group.width !== undefined || group.height !== undefined)) {
           throw new TypeError('Initial viewport options require a new tab (omit sessionID or use a falsy value).');
@@ -283,11 +291,13 @@ function createServer(env: Env, publicOrigin: string) {
           await browser.initialize({ sessionId, width: group.width ?? 1280, height: group.height ?? 720,
             ...options });
         }
-        return { actionIndex: index, sessionID: sessionId, ok: true, response: await operation(browser, { ...group, sessionId }, suppliedID === undefined) };
+        responses.push({ actionIndex: index, sessionID: sessionId, ok: true,
+          response: await operation(browser, { ...group, sessionId }, suppliedID === undefined) });
       } catch (error) {
-        return { actionIndex: index, sessionID: sessionId, ok: false, ...sessionError(error) };
+        responses.push({ actionIndex: index, sessionID: sessionId, ok: false, ...sessionError(error) });
       }
-    })) };
+    }
+    return { responses };
   };
 
   const withWebResult = <T extends { page?: { url: string; title: string; text: string } }>(value: T) => {
@@ -398,42 +408,42 @@ function createServer(env: Env, publicOrigin: string) {
 
   server.registerTool('servo_evaluate', {
     title: 'Servo evaluate',
-    description: 'Evaluate a JavaScript expression in each selected page in parallel. Every entry carries its own script and budget. If the script returns a promise, it is awaited within the budget. Each action returns a response with a WebDriver-style JSON clone, such as {"Ok":{"String":"…"}} or {"Err":…}; return JSON.stringify(value) for complex data. Scripts can modify pages or cause external effects.',
+    description: 'Evaluate a JavaScript expression in each selected page in array order. Every entry carries its own script and budget. If the script returns a promise, it is awaited within the budget. Each action returns a response with a WebDriver-style JSON clone, such as {"Ok":{"String":"…"}} or {"Err":…}; return JSON.stringify(value) for complex data. Scripts can modify pages or cause external effects.',
     inputSchema: evaluateSchema,
     _meta: browserControlMeta
   }, async (input) => safely(async () => runSessions(input, (browser, group) => group.readiness ? browser.evaluate(group.script, group.readiness) : browser.evaluate(group.script))));
 
   server.registerTool('servo_click', {
     title: 'Servo click',
-    description: 'Click different device-pixel coordinates in multiple selected tabs in parallel. Ground each entry’s coordinates in that tab’s screenshot or measured DOM bounds. Clicks can submit forms or trigger page actions.',
+    description: 'Click device-pixel coordinates in selected tabs in array order. Ground each entry’s coordinates in that tab’s screenshot or measured DOM bounds. Clicks can submit forms or trigger page actions.',
     inputSchema: clickSchema,
     _meta: browserUiMeta
   }, async (input) => safely(async () => runSessions(input, (browser, group) => (group.readiness ? browser.click(group.x, group.y, group.button, group.readiness) : browser.click(group.x, group.y, group.button)))));
 
   server.registerTool('servo_type_text', {
     title: 'Servo type text',
-    description: 'Type per-session text into each selected tab’s currently focused control in parallel. Focus the intended fields first. Typing can trigger live search, autosave, or other page effects.',
+    description: 'Type per-session text into each selected tab’s currently focused control in array order. Focus the intended fields first. Typing can trigger live search, autosave, or other page effects.',
     inputSchema: typeTextSchema,
     _meta: browserUiMeta
   }, async (input) => safely(async () => runSessions(input, (browser, group) => (group.readiness ? browser.typeText(group.text, group.readiness) : browser.typeText(group.text)))));
 
   server.registerTool('servo_press_key', {
     title: 'Servo press key',
-    description: 'Press a key in multiple selected tabs in parallel. Each entry has its own key. Focus intended controls first; Enter may submit forms.',
+    description: 'Press a key in selected tabs in array order. Each entry has its own key. Focus intended controls first; Enter may submit forms.',
     inputSchema: keySchema,
     _meta: browserUiMeta
   }, async (input) => safely(async () => runSessions(input, (browser, group) => (group.readiness ? browser.pressKey(group.key, group.readiness) : browser.pressKey(group.key)))));
 
   server.registerTool('servo_scroll', {
     title: 'Servo scroll',
-    description: 'Scroll multiple selected tabs in parallel. Each entry has its own pixel deltas and optional viewport point.',
+    description: 'Scroll selected tabs in array order. Each entry has its own pixel deltas and optional viewport point.',
     inputSchema: scrollSchema,
     _meta: browserUiMeta
   }, async (input) => safely(async () => runSessions(input, (browser, group) => (group.readiness ? browser.scroll(group.deltaX, group.deltaY, group.x, group.y, group.readiness) : browser.scroll(group.deltaX, group.deltaY, group.x, group.y)))));
 
   server.registerTool('servo_history', {
     title: 'Servo history',
-    description: 'Move multiple selected tabs backward or forward in their live Servo history. Each entry chooses its own direction. History is not part of the restore snapshot and resets after the runtime is discarded.',
+    description: 'Move selected tabs backward or forward in their live Servo history, in array order. Each entry chooses its own direction. History is not part of the restore snapshot and resets after the runtime is discarded.',
     inputSchema: historySchema,
     _meta: browserUiMeta
   }, async (input) => safely(async () => runSessions(input, (browser, group) => (group.readiness ? browser.history(group.direction, group.readiness) : browser.history(group.direction)))));
