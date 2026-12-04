@@ -15,14 +15,28 @@ const WIDGET_INLINE_SCREENSHOT_BYTES = 96 * 1024;
 const MAX_SCRIPT_BYTES = 64 * 1024;
 const MAX_FONT_BASE64_BYTES = 44_739_244;
 
-const multiSession = <T extends z.ZodRawShape>(shape: T) => z.object({
-  actions: z.array(z.object({
-    sessionID: z.union([z.string().uuid(), z.literal(null), z.literal(false), z.literal(0), z.literal('')]).optional()
-      .describe('Omit or set to a falsy value to create a new tab and perform this action; provide an existing ID to reuse or restore that tab.'),
-    width: z.number().int().min(320).max(1920).optional().describe('Initial viewport width for a new tab only; defaults to 1280.'),
-    height: z.number().int().min(240).max(1600).optional().describe('Initial viewport height for a new tab only; defaults to 720.'),
-  }).extend(shape).strict()).min(1).max(20),
-}).strict();
+const sessionIdSchema = z.union([z.string().uuid(), z.literal(null), z.literal(false), z.literal(0), z.literal('')]);
+const sessionTargetShape = {
+  sessionId: sessionIdSchema.optional()
+    .describe('Canonical session target. Omit or use a falsy value to create a new tab for this entry; use an existing UUID to reuse or restore that tab.'),
+  sessionID: sessionIdSchema.optional()
+    .describe('Compatibility alias for sessionId. If both are supplied, they must identify the same target.'),
+  width: z.number().int().min(320).max(1920).optional().describe('Initial viewport width for a new tab only; defaults to 1280.'),
+  height: z.number().int().min(240).max(1600).optional().describe('Initial viewport height for a new tab only; defaults to 720.'),
+};
+const sessionBatch = <T extends z.ZodTypeAny>(entrySchema: T) => z.union([
+  z.object({ sessions: z.array(entrySchema).min(1).max(20) }).strict(),
+  // Keep the newer actions key as an input-only compatibility alias.
+  z.object({ actions: z.array(entrySchema).min(1).max(20) }).strict(),
+]).transform((input) => ({ sessions: 'sessions' in input ? input.sessions : input.actions }));
+const multiSession = <T extends z.ZodRawShape>(shape: T) => {
+  const entrySchema = z.object(sessionTargetShape).extend(shape).strict().refine(
+    (entry) => entry.sessionId === undefined || entry.sessionID === undefined
+      || entry.sessionId === entry.sessionID || (!entry.sessionId && !entry.sessionID),
+    { message: 'sessionId and sessionID must match when both aliases are supplied.' },
+  );
+  return sessionBatch(entrySchema);
+};
 const readinessSchema = z.object({
   strategy: z.enum(['none', 'commit', 'load', 'domquiet', 'networkidle']).optional(),
   quietMs: z.number().finite().nonnegative().max(30_000).optional(),
@@ -67,6 +81,7 @@ const capabilitiesSchema = multiSession({});
 const inspectSchema = multiSession({ readiness: readinessSchema.optional() });
 
 export type WidgetScreenshot = {
+  sessionId: string;
   sessionID: string;
   mimeType: 'image/png';
   url: string;
@@ -139,6 +154,7 @@ async function publishWidgetScreenshot(
     const published = await browser.publishWidgetScreenshot(png);
     if (typeof published?.token !== 'string' || !/^[0-9a-f-]{36}$/i.test(published.token)) return undefined;
     const shot: WidgetScreenshot = {
+      sessionId,
       sessionID: sessionId,
       mimeType: 'image/png',
       url: new URL(`/screenshots/${sessionId}/${published.token}`, origin).href,
@@ -229,20 +245,16 @@ function createServer(env: Env, publicOrigin: string) {
     'openai/outputTemplate': SEARCH_WIDGET_URI,
   };
 
-  const searchActionSchema = z.object({
-    sessionID: z.union([z.string().uuid(), z.literal(null), z.literal(false), z.literal(0), z.literal('')]).optional()
-      .describe('Reuse this Servo tab, or omit/use a falsy value to create a new independent tab for this search action.'),
-    width: z.number().int().min(320).max(1920).optional(),
-    height: z.number().int().min(240).max(1600).optional(),
+  const searchBatchSchema = multiSession({
     query: z.string().trim().min(1).max(512),
     limit: z.number().int().min(1).max(10).default(8),
     provider: z.enum(['auto', 'brave', 'google', 'bing', 'duckduckgo', 'yandex', 'all']).default('auto'),
-  }).strict();
+  });
 
   server.registerTool('servo_web_search', {
     title: 'Servo web search',
-    description: 'Run multiple web searches in separate Servo WASM browser sessions. Each actions entry has its own query/provider and optional sessionID; omitted or falsy IDs create independent new tabs. Actions run sequentially in array order and return their session IDs. Each provider within one search action runs sequentially in that action tab, preserving browser origin, cookies and navigation state. Results are best-effort.',
-    inputSchema: z.object({ actions: z.array(searchActionSchema).min(1).max(20) }).strict(),
+    description: 'Run multiple web searches using a sessions array. Each entry has its own query/provider and optional sessionId; omitted or falsy IDs create a fresh tab. Entries run sequentially in array order, and repeated IDs reuse the same tab. Each provider within one search action runs sequentially in that action tab, preserving browser origin, cookies and navigation state. Results are best-effort.',
+    inputSchema: searchBatchSchema,
     _meta: searchUiMeta,
   }, async (input) => safely(async () => runSessions(input, async (browser, action) => {
     const data = await browser.search(action.query, action.limit, action.provider);
@@ -250,7 +262,7 @@ function createServer(env: Env, publicOrigin: string) {
   })));
 
   type SessionGroup = { width?: number; height?: number };
-  type SessionInput<T extends { sessionID?: unknown }> = { actions: T[] };
+  type SessionInput<T extends { sessionId?: unknown; sessionID?: unknown }> = { sessions: T[] };
   const sessionError = (error: unknown) => ({
     error: error instanceof Error ? error.message.slice(0, 2048) : 'Servo request failed.',
     ...(error instanceof Error && 'code' in error && error.code === 'SESSION_NOT_FOUND'
@@ -277,8 +289,8 @@ function createServer(env: Env, publicOrigin: string) {
     }> = [];
     // Execute in input order. Repeated IDs intentionally target the same tab,
     // so sequential execution avoids racing operations against one Durable Object.
-    for (const [index, group] of input.actions.entries()) {
-      const suppliedID = group.sessionID || undefined;
+    for (const [index, group] of input.sessions.entries()) {
+      const suppliedID = (group.sessionId !== undefined ? group.sessionId : group.sessionID) || undefined;
       const sessionId = suppliedID ?? crypto.randomUUID();
       try {
         // Validate navigation before allocating a runtime or restoring an existing tab.
@@ -291,10 +303,10 @@ function createServer(env: Env, publicOrigin: string) {
           await browser.initialize({ sessionId, width: group.width ?? 1280, height: group.height ?? 720,
             ...options });
         }
-        responses.push({ actionIndex: index, sessionID: sessionId, ok: true,
+        responses.push({ actionIndex: index, sessionId, sessionID: sessionId, ok: true,
           response: await operation(browser, { ...group, sessionId }, suppliedID === undefined) });
       } catch (error) {
-        responses.push({ actionIndex: index, sessionID: sessionId, ok: false, ...sessionError(error) });
+        responses.push({ actionIndex: index, sessionId, sessionID: sessionId, ok: false, ...sessionError(error) });
       }
     }
     return { responses };
@@ -364,11 +376,23 @@ function createServer(env: Env, publicOrigin: string) {
     'openai/outputTemplate': HTTP_WIDGET_URI,
     'openai/widgetAccessible': true,
   };
-  const runHttpActions = async (actions: Array<z.infer<typeof httpRequestSchema>>) => {
+  const httpRequestEntrySchema = httpRequestSchema.extend({ sessionId: sessionIdSchema.optional() }).strict().refine(
+    (entry) => entry.sessionId === undefined || entry.sessionID === undefined
+      || entry.sessionId === entry.sessionID || (!entry.sessionId && !entry.sessionID),
+    { message: 'sessionId and sessionID must match when both aliases are supplied.' },
+  );
+  const httpVerbEntrySchema = httpVerbRequestSchema.extend({ sessionId: sessionIdSchema.optional() }).strict().refine(
+    (entry) => entry.sessionId === undefined || entry.sessionID === undefined
+      || entry.sessionId === entry.sessionID || (!entry.sessionId && !entry.sessionID),
+    { message: 'sessionId and sessionID must match when both aliases are supplied.' },
+  );
+  const httpRequestBatchSchema = sessionBatch(httpRequestEntrySchema);
+  const httpVerbBatchSchema = sessionBatch(httpVerbEntrySchema);
+  const runHttpActions = async (sessions: Array<z.infer<typeof httpRequestSchema> & { sessionId?: string | null | false | 0 | '' }>) => {
     const widgetScreenshots: Array<{ actionIndex: number; mimeType: string; url: string; data?: string }> = [];
     // HTTP actions are browser actions: each action has an isolated Servo
     // session unless the caller explicitly selects an existing session ID.
-    const execution = await runSessions({ actions },
+    const execution = await runSessions({ sessions },
       async (browser, action) => requestHttp(action, await browser.requestHttp(action)),
       () => ({ html: '<!doctype html><html><head><title>Servo HTTP session</title></head><body></body></html>' }),
     );
@@ -392,18 +416,18 @@ function createServer(env: Env, publicOrigin: string) {
   server.registerTool('servo_http_request', {
     title: 'Servo HTTP request',
     description: 'Send bounded public HTTP(S) requests through Servo-WASM’s Cloudflare MESH transport. Browser CORS does not apply, so JSON API hosts need not serve an HTML page or CORS headers. A Servo session is created or reused for each action, but HTTP requests do not inherit browser cookies; credential-bearing headers are rejected. Redirect destinations are revalidated and HTTPS downgrade redirects are blocked. Returns the sessionID with status, headers, body and citation-style results.',
-    inputSchema: z.object({ actions: z.array(httpRequestSchema.strict()).min(1).max(20) }).strict(),
+    inputSchema: httpRequestBatchSchema,
     _meta: httpUiMeta,
-  }, async ({ actions }) => safely(() => runHttpActions(actions)));
+  }, async ({ sessions }) => safely(() => runHttpActions(sessions)));
 
   for (const method of HTTP_METHODS) {
     const name = `servo_http_${method.toLowerCase()}`;
     server.registerTool(name, {
       title: `Servo HTTP ${method}`,
       description: `Perform ${method} requests through Servo-WASM’s bounded Cloudflare MESH transport. Browser CORS and page cookies do not apply; credential-bearing headers are rejected. Redirect destinations are revalidated. Returns the resulting sessionID with status, headers and bounded response body.`,
-      inputSchema: z.object({ actions: z.array(httpVerbRequestSchema.strict()).min(1).max(20) }).strict(),
+      inputSchema: httpVerbBatchSchema,
       _meta: httpUiMeta,
-    }, async ({ actions }) => safely(() => runHttpActions(actions.map((action) => ({ ...action, method })))));
+    }, async ({ sessions }) => safely(() => runHttpActions(sessions.map((action) => ({ ...action, method })))));
   }
 
   server.registerTool('servo_evaluate', {
