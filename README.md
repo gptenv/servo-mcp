@@ -178,7 +178,8 @@ npm test
 npm run dev
 ```
 
-Run `git submodule update --init` and stage the browser engine following the
+Run `git submodule update --init --remote servo-wasm` to fetch the rolling main
+RPC contract, and stage the browser engine following the
 [servo-wasm Worker instructions](servo-wasm/ports/servo-js-wasm/cloudflare-worker/README.md)
 before starting both Workers with `npm run dev`.
 
@@ -206,11 +207,25 @@ before deploying this Worker to a new environment. The production migration is
 defined in the servo-wasm configuration and transfers the existing session
 namespace with its contents.
 
+### Browser RPC compatibility
+
+The MCP Worker does not build, bundle, or install a Servo-WASM browser artifact.
+It imports shared request validation and types from the pinned submodule checkout,
+then delegates browser calls to the `ServoBrowserSession` Durable Object class
+on the `servo-wasm` Worker. The MCP TypeScript check verifies the RPC surface
+against that checkout; production deployment also requires the deployed browser
+Worker to provide the matching RPC methods. For prospective backend changes,
+check out the candidate submodule revision locally and run typecheck and tests;
+refresh to Servo-WASM main before committing. Do not restore the old locally
+bundled browser runtime.
+
+
 CI runs the MCP typecheck and tests, then deploys the MCP Worker on `main`
 using the repository's `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`
 secrets. The token needs Workers Scripts:Edit and Account Settings:Read on
 the target account. The browser Worker's deployment credentials additionally
-need Connectivity Directory:Bind for the `MESH` binding.
+need Connectivity Directory:Bind for the `MESH` binding. New pushes to main
+cancel superseded push-triggered CI runs; PR and manual runs remain independent.
 
 - MCP endpoint: <https://servo-mcp.defcronyke.workers.dev/mcp>
 - Health: <https://servo-mcp.defcronyke.workers.dev/health>
